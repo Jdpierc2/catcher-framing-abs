@@ -1,4 +1,4 @@
-"""Estimate catcher framing effects for 2025 and 2026 and compare them.
+"""Estimate catcher framing effects for 2024, 2025, and 2026 and compare them.
 
 Step 1. Expected-strike model: for each season, a gradient-boosted classifier
         predicts whether a taken pitch is called a strike from location, count,
@@ -10,11 +10,15 @@ Step 2. Catcher effects: a Bayesian mixed-effects logistic model of called strik
         pitcher. Partial pooling shrinks catchers with few pitches toward average.
 Step 3. Translation: each catcher's effect is converted to extra called strikes
         per 1,000 called pitches, holding his own pitch mix fixed.
+Step 4. Comparison: 2024 -> 2025 (both before ABS) is the baseline for how much
+        framing estimates normally change between seasons; 2025 -> 2026 spans the
+        arrival of ABS challenges. Bootstrap intervals resample catchers.
 
 Run from the project root:  python scripts/03_fit_model.py
 """
 
 import re
+import warnings
 from pathlib import Path
 
 import duckdb
@@ -30,7 +34,10 @@ import config
 ROOT = Path(__file__).resolve().parent.parent
 PROCESSED = ROOT / config.PROCESSED_DIR
 DB = PROCESSED / "framing.duckdb"
-MIN_PITCHES = 500  # catchers below this in either season are left out of the comparison
+MIN_PITCHES = 500   # catchers below this in a season are left out of comparisons
+MAX_ITER = 3000     # variational fit iterations; 1,000 fell short on the 2026 data
+N_BOOT = 2000
+PAIRS = [(2024, 2025, "baseline, both pre-ABS"), (2025, 2026, "spans ABS arrival")]
 
 FEATURES = ["plate_x", "plate_z_norm", "balls", "strikes", "batter_right", "pitcher_right"]
 
@@ -69,14 +76,17 @@ def expected_strike_probs(season_df: pd.DataFrame) -> np.ndarray:
     return np.clip(probs, 0.001, 0.999)
 
 
-def fit_catcher_effects(season_df: pd.DataFrame) -> pd.DataFrame:
-    """Mixed-effects logistic model; returns one row per catcher."""
+def fit_catcher_effects(season_df: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
+    """Mixed-effects logistic model; returns one row per catcher and whether it converged."""
     model = BinomialBayesMixedGLM.from_formula(
         "is_strike ~ x_logit",
         vc_formulas={"catcher": "0 + C(catcher_id)", "pitcher": "0 + C(pitcher_id)"},
         data=season_df,
     )
-    result = model.fit_vb(minim_opts={"maxiter": 1000})  # default iterations stop short of convergence
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = model.fit_vb(minim_opts={"maxiter": MAX_ITER})
+    converged = not any("did not converge" in str(w.message) for w in caught)
 
     re_all = result.random_effects()
     catcher_rows = re_all[re_all.index.str.contains("catcher_id")]
@@ -100,7 +110,7 @@ def fit_catcher_effects(season_df: pd.DataFrame) -> pd.DataFrame:
         .reset_index()
     )
     per_catcher["strikes_per_1000"] *= 1000
-    return effects.merge(per_catcher, on="catcher_id")
+    return effects.merge(per_catcher, on="catcher_id"), converged
 
 
 def add_names(effects: pd.DataFrame) -> pd.DataFrame:
@@ -114,6 +124,42 @@ def add_names(effects: pd.DataFrame) -> pd.DataFrame:
         print(f"could not look up catcher names ({err}); IDs only")
         effects["catcher_name"] = None
         return effects
+
+
+def bootstrap_ci(a: np.ndarray, b: np.ndarray, stat, rng) -> tuple[float, float]:
+    """95% percentile interval for stat(a, b), resampling catchers with replacement."""
+    n = len(a)
+    draws = []
+    for _ in range(N_BOOT):
+        idx = rng.integers(0, n, n)
+        draws.append(stat(a[idx], b[idx]))
+    return tuple(np.percentile(draws, [2.5, 97.5]))
+
+
+def compare_pairs(effects: pd.DataFrame) -> pd.DataFrame:
+    rng = np.random.default_rng(0)
+    qualified = effects[effects["n_called"] >= MIN_PITCHES]
+    wide = qualified.pivot_table(index=["catcher_id", "catcher_name"], columns="season",
+                                 values="strikes_per_1000", dropna=False)
+    corr = lambda a, b: np.corrcoef(a, b)[0, 1]
+    sd_ratio = lambda a, b: np.std(b, ddof=1) / np.std(a, ddof=1)
+
+    rows = []
+    for first, second, label in PAIRS:
+        pair = wide[[first, second]].dropna()
+        a, b = pair[first].to_numpy(), pair[second].to_numpy()
+        rows.append({
+            "comparison": f"{first} -> {second}",
+            "note": label,
+            "catchers": len(pair),
+            "correlation": corr(a, b),
+            "corr_95ci": "[{:.2f}, {:.2f}]".format(*bootstrap_ci(a, b, corr, rng)),
+            f"sd_first": np.std(a, ddof=1),
+            f"sd_second": np.std(b, ddof=1),
+            "sd_ratio": sd_ratio(a, b),
+            "sd_ratio_95ci": "[{:.2f}, {:.2f}]".format(*bootstrap_ci(a, b, sd_ratio, rng)),
+        })
+    return pd.DataFrame(rows), wide
 
 
 def main():
@@ -131,7 +177,8 @@ def main():
         season_df["x_logit"] = logit(p)
 
         print("fitting mixed-effects model ...")
-        effects = fit_catcher_effects(season_df)
+        effects, converged = fit_catcher_effects(season_df)
+        print(f"mixed model converged: {'yes' if converged else 'NO'}")
         effects.insert(0, "season", season)
         all_effects.append(effects)
 
@@ -143,25 +190,28 @@ def main():
     con.execute("CREATE OR REPLACE TABLE catcher_effects AS SELECT * FROM effects_df")
     con.close()
 
-    # Compare catchers with enough called pitches in both seasons.
+    print(f"\nSpread of catcher effects by season ({MIN_PITCHES}+ called pitches), "
+          "extra strikes per 1,000 called pitches:")
     qualified = effects[effects["n_called"] >= MIN_PITCHES]
-    wide = qualified.pivot_table(index=["catcher_id", "catcher_name"], columns="season",
-                                 values="strikes_per_1000", dropna=False).dropna()
-    wide.columns = [f"s{c}" for c in wide.columns]
-    wide["change"] = wide["s2026"] - wide["s2025"]
+    print(qualified.groupby("season")["strikes_per_1000"]
+          .agg(catchers="size", sd="std").round(1).to_string())
 
-    print(f"\nCatchers with {MIN_PITCHES}+ called pitches in both seasons: {len(wide)}")
-    print(f"Correlation of 2025 and 2026 effects: {wide['s2025'].corr(wide['s2026']):.2f}")
-    print("Spread of effects (SD, extra strikes per 1,000 called pitches):")
-    for s in ("s2025", "s2026"):
-        print(f"  {s[1:]}: {wide[s].std():.1f}")
+    summary, wide = compare_pairs(effects)
+    print("\nSeason-to-season comparison (catchers qualified in both seasons):")
+    print(summary.round(2).to_string(index=False))
+
+    pair = wide[[2025, 2026]].dropna().copy()
+    pair["change"] = pair[2026] - pair[2025]
     print("\nTop 10 framers in 2025 and how they did in 2026:")
-    print(wide.sort_values("s2025", ascending=False).head(10).round(1).to_string())
+    print(pair.sort_values(2025, ascending=False).head(10).round(1).to_string())
     print("\nBiggest gains and losses, 2025 to 2026:")
-    print(wide.sort_values("change").iloc[np.r_[0:5, -5:0]].round(1).to_string())
+    print(pair.sort_values("change").iloc[np.r_[0:5, -5:0]].round(1).to_string())
 
+    wide.columns = [f"s{c}" for c in wide.columns]
     wide.reset_index().to_csv(PROCESSED / "catcher_comparison.csv", index=False)
-    print(f"\nsaved {PROCESSED / 'catcher_effects.csv'} and catcher_comparison.csv")
+    summary.to_csv(PROCESSED / "comparison_summary.csv", index=False)
+    print(f"\nsaved catcher_effects.csv, catcher_comparison.csv, comparison_summary.csv "
+          f"to {PROCESSED}")
 
 
 if __name__ == "__main__":

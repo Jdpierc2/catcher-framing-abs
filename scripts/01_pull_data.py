@@ -1,6 +1,6 @@
-"""Pull Statcast pitches and catcher framing leaderboards for 2025 and 2026.
+"""Pull Statcast pitches and catcher framing leaderboards for 2024, 2025, and 2026.
 
-Pulls the same window (April 1 - May 31) in both seasons, one week at a time,
+Pulls the same window (April 1 - May 31) in each season, one week at a time,
 and saves each week as its own Parquet file. Weeks already on disk are skipped,
 so the script can be stopped and rerun without starting over.
 
@@ -20,6 +20,7 @@ RAW = Path(config.RAW_DIR)
 RAW.mkdir(parents=True, exist_ok=True)
 
 WINDOWS = {
+    2024: ("2024-04-01", "2024-05-31"),  # pre-ABS baseline for the 2024 -> 2025 comparison
     2025: ("2025-04-01", "2025-05-31"),
     2026: ("2026-04-01", "2026-05-31"),
 }
